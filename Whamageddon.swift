@@ -68,12 +68,14 @@ final class EIM {
     }
 }
 
-// MARK: - Microphone -> 1 s windows every 0.5 s -> vote rule (>= 4 of the last 8 windows with wham >= 0.6)
+// MARK: - Microphone -> 1 s windows every 0.5 s -> votes (windows of the last 8 with wham >= threshold)
 final class Listener {
     private let engine = AVAudioEngine()
     private let queue = DispatchQueue(label: "wham.listener")
     private let eim: EIM
     private var pending: [Float] = [], window: [Float] = [], votes: [Bool] = []
+    private var recent: [Float] = [], alertAudio: [Float] = []  // last 30 s / snapshot at the last alert (memory only)
+    private var threshold = 0.6
     private(set) var running = false
     var onScore: (_ wham: Double, _ votes: Int) -> Void = { _, _ in }  // every window, on the main thread
     var onNoMic: () -> Void = {}
@@ -114,40 +116,59 @@ final class Listener {
         running = false
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        queue.async { self.pending = []; self.window = []; self.votes = [] }
+        queue.async { self.pending = []; self.window = []; self.votes = []; self.recent = [] }
+    }
+
+    func setThreshold(_ t: Double) { queue.async { self.threshold = t } }
+
+    func markAlert() { queue.async { self.alertAudio = self.recent } }
+
+    /// Writes the 30 s of audio before the last alert to a WAV file (only when the user reports a false positive).
+    func saveAlertAudio(to url: URL) {
+        queue.async {
+            let ints = self.alertAudio.map { Int16(max(-1, min(1, $0)) * 32767) }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? wav(ints, rate: 16000).write(to: url)
+        }
     }
 
     private func feed(_ samples: [Float]) {
+        recent = Array((recent + samples).suffix(30 * 16000))
         pending += samples
         while pending.count >= 8000 {
             window = Array((window + pending.prefix(8000)).suffix(16000))
             pending.removeFirst(8000)
             guard window.count == 16000, let p = eim.wham(window) else { continue }
-            votes = Array((votes + [p >= 0.6]).suffix(8))
+            votes = Array((votes + [p >= threshold]).suffix(8))
             let n = votes.filter { $0 }.count
             DispatchQueue.main.async { if self.running { self.onScore(p, n) } }
         }
     }
 }
 
-// MARK: - Siren: a generated wailing tone (no sound file needed)
-func sirenWAV(seconds: Double = 6, rate: Double = 22050) -> Data {
-    let n = Int(seconds * rate)
+// MARK: - WAV files and the siren (a generated wailing tone, no sound file needed)
+func wav(_ samples: [Int16], rate: Int) -> Data {
     var d = Data()
     func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
     func u16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
-    d.append(contentsOf: Array("RIFF".utf8)); u32(UInt32(36 + n * 2)); d.append(contentsOf: Array("WAVEfmt ".utf8))
+    d.append(contentsOf: Array("RIFF".utf8)); u32(UInt32(36 + samples.count * 2)); d.append(contentsOf: Array("WAVEfmt ".utf8))
     u32(16); u16(1); u16(1); u32(UInt32(rate)); u32(UInt32(rate * 2)); u16(2); u16(16)
-    d.append(contentsOf: Array("data".utf8)); u32(UInt32(n * 2))
-    var phase = 0.0
-    for i in 0..<n {
-        let t = Double(i) / rate
-        phase += 2 * .pi * (900 + 400 * sin(2 * .pi * 0.5 * t)) / rate  // sweeps 500-1300 Hz
-        let fade = min(1, t * 20, (seconds - t) * 20)
-        let s = (sin(phase) + 0.3 * sin(2 * phase)) / 1.3 * 0.6 * fade
-        u16(UInt16(bitPattern: Int16(s * 32767)))
-    }
+    d.append(contentsOf: Array("data".utf8)); u32(UInt32(samples.count * 2))
+    samples.forEach { u16(UInt16(bitPattern: $0)) }
     return d
+}
+
+func sirenWAV(seconds: Double = 6, rate: Double = 22050) -> Data {
+    var phase = 0.0
+    let samples = (0..<Int(seconds * rate)).map { i -> Int16 in
+        let t = Double(i) / rate
+        let freq: Double = 900 + 400 * sin(2 * Double.pi * 0.5 * t)  // sweeps 500-1300 Hz
+        phase += 2 * Double.pi * freq / rate
+        let fade: Double = min(1, t * 20, (seconds - t) * 20)
+        let s: Double = (sin(phase) + 0.3 * sin(2 * phase)) / 1.3 * 0.6 * fade
+        return Int16(s * 32767)
+    }
+    return wav(samples, rate: Int(rate))
 }
 
 // MARK: - ASCII art
@@ -204,6 +225,7 @@ final class SnowView: NSView {
     private let cell: NSSize
     private let safeTop: CGFloat  // height hidden by the notch / menu bar area
     var onClick: () -> Void = {}
+    var onFalsePositive: () -> Void = {}
 
     init(frame: NSRect, safeTop: CGFloat) {
         // as large as fits both the width and the height below the notch (max 18 pt)
@@ -214,8 +236,20 @@ final class SnowView: NSView {
         cell = ("W" as NSString).size(withAttributes: [.font: font])
         self.safeTop = safeTop
         super.init(frame: frame)
+        let button = NSButton(title: "", target: self, action: #selector(falsePositive))
+        button.isBordered = false
+        button.attributedTitle = NSAttributedString(string: "  False positive! (I promise)  ", attributes:
+            [.font: NSFont.monospacedSystemFont(ofSize: 17, weight: .bold), .foregroundColor: NSColor.white])
+        button.wantsLayer = true
+        button.layer?.backgroundColor = NSColor.systemRed.cgColor
+        button.layer?.cornerRadius = 10
+        button.sizeToFit()
+        button.frame.size.height += 16
+        button.frame.origin = NSPoint(x: (frame.width - button.frame.width) / 2, y: frame.height - button.frame.height - 36)
+        addSubview(button)
     }
     required init?(coder: NSCoder) { fatalError() }
+    @objc private func falsePositive() { onFalsePositive() }
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -261,6 +295,7 @@ final class Overlay {
     private var timer: Timer?
     private var activity: NSObjectProtocol?
     var onHide: () -> Void = {}
+    var onFalsePositive: () -> Void = {}
     var isShowing: Bool { !windows.isEmpty }
 
     func show(seconds: Double = 15) {
@@ -276,6 +311,7 @@ final class Overlay {
             let view = SnowView(frame: NSRect(origin: .zero, size: screen.frame.size),
                                 safeTop: max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY))
             view.onClick = { [weak self] in self?.hide() }
+            view.onFalsePositive = { [weak self] in self?.onFalsePositive() }
             w.contentView = view
             w.orderFrontRegardless()
             windows.append(w)
@@ -306,24 +342,42 @@ final class App: NSObject, NSApplicationDelegate {
     private let pauseItem = NSMenuItem(title: "Pause detections", action: #selector(togglePause), keyEquivalent: "")
     private let muteItem = NSMenuItem(title: "Mute siren", action: #selector(toggleMute), keyEquivalent: "")
     private let scoreItem = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
+    private let levelItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let fpItem = NSMenuItem(title: "False positive! (I promise)", action: #selector(falsePositive), keyEquivalent: "")
+    private let resetItem = NSMenuItem(title: "Reset sensitivity", action: #selector(resetSensitivity), keyEquivalent: "")
     private let overlay = Overlay()
     private let siren = try? AVAudioPlayer(data: sirenWAV())
     private var eim: EIM?
     private var listener: Listener?
-    private var lastHidden = Date.distantPast
+    private var quietUntil = Date.distantPast
     private let defaults = UserDefaults.standard
+    // each false-positive report moves one step down: a window must score higher, and more windows must agree
+    private let levels: [(name: String, threshold: Double, votes: Int)] =
+        [("normal", 0.6, 5), ("lower", 0.7, 6), ("low", 0.8, 6), ("lowest", 0.9, 7)]
+    private var level: (name: String, threshold: Double, votes: Int) {
+        levels[min(defaults.integer(forKey: "sensitivity"), levels.count - 1)]
+    }
+    private let fpFolder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Whamageddon Detector/false-positives")
 
     func applicationDidFinishLaunching(_ note: Notification) {
-        pauseItem.target = self
-        muteItem.target = self
+        [pauseItem, muteItem, fpItem, resetItem].forEach { $0.target = self }
         let menu = NSMenu()
+        menu.autoenablesItems = false
         scoreItem.isEnabled = false
-        [scoreItem, .separator(), pauseItem, muteItem, .separator(),
+        levelItem.isEnabled = false
+        fpItem.isEnabled = false
+        [scoreItem, levelItem, .separator(), fpItem, .separator(), pauseItem, muteItem, resetItem, .separator(),
          NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")].forEach(menu.addItem)
         item.menu = menu
         item.button?.image = NSImage(systemSymbolName: "snowflake", accessibilityDescription: "Whamageddon Detector")
         siren?.numberOfLoops = 1
-        overlay.onHide = { [weak self] in self?.siren?.stop(); self?.lastHidden = Date() }
+        overlay.onHide = { [weak self] in
+            guard let self else { return }
+            siren?.stop()
+            quietUntil = max(quietUntil, Date().addingTimeInterval(30))
+        }
+        overlay.onFalsePositive = { [weak self] in self?.falsePositive() }
 
         guard let path = Bundle.main.path(forResource: "model", ofType: "eim"), let eim = EIM(path: path) else {
             item.button?.toolTip = "Whamageddon Detector: could not start model.eim"
@@ -335,8 +389,11 @@ final class App: NSObject, NSApplicationDelegate {
         listener?.onNoMic = { [weak self] in self?.scoreItem.title = "No microphone access (System Settings › Privacy)" }
         listener?.onScore = { [weak self] p, votes in
             let bar = String(repeating: "#", count: Int((p * 10).rounded())).padding(toLength: 10, withPad: "-", startingAt: 0)
-            self?.scoreItem.title = "Wham! [\(bar)] \(Int((p * 100).rounded()))%   votes \(votes)/8 (4 = alert)"
-            if votes >= 4 { self?.alert() }
+            guard let self else { return }
+            let quiet = Int(quietUntil.timeIntervalSinceNow.rounded(.up))
+            scoreItem.title = "Wham! [\(bar)] \(Int((p * 100).rounded()))%   votes \(votes)/8 (\(level.votes) = alert)"
+                + (quiet > 0 && !overlay.isShowing ? "   quiet \(quiet)s" : "")
+            if votes >= level.votes { alert() }
         }
         update()
         if CommandLine.arguments.contains("--test") { alert(force: true) }
@@ -349,9 +406,10 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func alert(force: Bool = false) {
         // alert whenever a detection is confirmed, except while one is showing or within 30 s of the last one ending
-        guard !overlay.isShowing,
-              force || (!defaults.bool(forKey: "paused") && Date().timeIntervalSince(lastHidden) > 30) else { return }
+        guard !overlay.isShowing, force || (!defaults.bool(forKey: "paused") && Date() > quietUntil) else { return }
         item.menu?.cancelTracking()  // close the menu if it's open, so the first click dismisses the alert
+        listener?.markAlert()
+        fpItem.isEnabled = true
         overlay.show()
         if !defaults.bool(forKey: "muted") {
             siren?.currentTime = 0
@@ -365,11 +423,26 @@ final class App: NSObject, NSApplicationDelegate {
         muteItem.state = defaults.bool(forKey: "muted") ? .on : .off
         item.button?.appearsDisabled = paused
         item.button?.toolTip = paused ? "Whamageddon Detector (paused)" : "Whamageddon Detector (listening)"
+        levelItem.title = "Sensitivity: \(level.name) (\(level.votes) of 8 windows ≥ \(Int(level.threshold * 100))%)"
+        resetItem.isEnabled = defaults.integer(forKey: "sensitivity") > 0
+        listener?.setThreshold(level.threshold)
         if paused { listener?.stop(); scoreItem.title = "Paused" } else if listener?.running == false {
             scoreItem.title = "Listening…"
             listener?.start()
         }
     }
+
+    /// Dismiss, keep the audio that fooled the model (for retraining), lower the sensitivity a step.
+    @objc private func falsePositive() {
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        listener?.saveAlertAudio(to: fpFolder.appendingPathComponent("fp-\(stamp).wav"))
+        defaults.set(min(defaults.integer(forKey: "sensitivity") + 1, levels.count - 1), forKey: "sensitivity")
+        fpItem.isEnabled = false
+        overlay.hide()  // starts the usual 30 s quiet period
+        update()
+    }
+
+    @objc private func resetSensitivity() { defaults.set(0, forKey: "sensitivity"); update() }
 
     @objc private func togglePause() { defaults.set(!defaults.bool(forKey: "paused"), forKey: "paused"); update() }
     @objc private func toggleMute() {
