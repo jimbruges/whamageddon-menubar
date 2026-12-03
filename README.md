@@ -3,6 +3,8 @@
 A tiny macOS menu bar app that listens for Wham!'s *Last Christmas*. When it hears the song, ASCII snow
 falls across every screen with a "WHAMAGEDDON DETECTED!" banner, and a siren plays.
 
+![The alert: ASCII snow over the whole screen, a "WHAMAGEDDON DETECTED!" banner, and a "False positive! (I promise)" button](docs/alert.png)
+
 - One Swift file ([Whamageddon.swift](Whamageddon.swift), about 460 lines). No dependencies, no Xcode project.
 - Detection runs on this Mac with `model.eim`, a TinyML audio classifier trained in
   [Edge Impulse](https://edgeimpulse.com) and built for macOS (Apple Silicon). Audio is never sent
