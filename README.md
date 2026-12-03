@@ -79,14 +79,16 @@ The app is ad-hoc signed, so macOS asks for microphone access again after each r
 The model was trained on 30 s store previews with simulated rooms and speakers, plus augmented
 recordings of the song playing in a room, captured on a laptop microphone. Its `not_wham` examples
 include 143 covers of the song, Christmas songs, speech, noise, about 1,250 other tracks across genres
-and decades, and 170 other Wham! and George Michael songs (so the singer alone isn't enough). Some of
-those tracks were EQ'd to sound like a laptop mic recording.
+and decades, 170 other Wham! and George Michael songs (so the singer alone isn't enough), and
+false-positive clips saved with this app. Some of those tracks were EQ'd to sound like a laptop mic
+recording.
 
-On held-out test clips, at the app's *normal* setting, it catches 16 of 20 Wham! clips. It raises no
+On held-out test clips, at the app's *normal* setting, it catches 17 of 20 Wham! clips. It raises no
 false alarms on 49 covers, Christmas songs and noise clips, on 237 music clips from tracks it never
 trained on, or on 35 other Wham! and George Michael songs. In real-room tests it catches a held-out
-laptop-mic recording of the song 3 s in. It doesn't alert on a held-out recording of Club Tropicana
-that set off the previous version.
+laptop-mic recording of the song 3 s in. Of the seven false-positive clips saved with this
+app so far, four are in its training data and three were held out. It alerts on none of them, at any
+sensitivity.
 
 All the real recordings so far come from one room and one laptop, so other rooms and microphones may
 still be harder. Covers that closely copy the original can occasionally score high. Saved false-positive
